@@ -194,6 +194,80 @@
   </section>
 
   <section>
+    <h3>Weekly and daily CRT (still active)</h3>
+    <p class="muted">
+      Markets that have a weekly or daily CRT that has not been cancelled. The bot drops a
+      CRT once a candle closes beyond its range or the target is reached, so every row here
+      is still live. Dates and times are shown in your device's time zone.
+    </p>
+    <p class="note" id="wdSummary">Waiting for CRT data...</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Market</th>
+            <th>Timeframe</th>
+            <th>Direction</th>
+            <th>Sweep candle closed</th>
+            <th>Candle 3 closed (confirmed)</th>
+            <th>CRT range</th>
+            <th>Sweep extreme</th>
+            <th>Target</th>
+            <th>Price</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody id="wdCrt">
+          <tr><td colspan="10">Waiting for CRT data...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h3>CRT key levels</h3>
+    <p class="muted">
+      The key levels of each active CRT: the CRT high, the 50% middle, the CRT low and the
+      sweep extreme. "Position" says whether price is in the premium (above 50%) or the
+      discount (below 50%) half of the range. A buy fits best in the discount half and a sell
+      in the premium half. "Nearest level" shows the closest key level and how far price is
+      from it; it turns yellow when price is within 0.15% of a level.
+    </p>
+    <div class="controls">
+      <label>Timeframes
+        <select id="klTf">
+          <option value="wd">Weekly + daily</option>
+          <option value="h4">4H and higher</option>
+          <option value="all">All</option>
+        </select>
+      </label>
+    </div>
+    <p class="note" id="klSummary">Waiting for CRT data...</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Market</th>
+            <th>Timeframe</th>
+            <th>Direction</th>
+            <th>CRT candle closed</th>
+            <th>CRT high</th>
+            <th>50%</th>
+            <th>CRT low</th>
+            <th>Sweep extreme</th>
+            <th>Price</th>
+            <th>Position</th>
+            <th>Nearest level</th>
+          </tr>
+        </thead>
+        <tbody id="keyLevels">
+          <tr><td colspan="11">Waiting for CRT data...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
     <h3>CRT radar</h3>
     <p class="muted">
       Every confirmed CRT the bot is tracking right now, highest timeframe first.
@@ -660,6 +734,128 @@
 
   function byTimeframeDesc(a, b) {
     return (TF_RANK[b.timeframe] || 0) - (TF_RANK[a.timeframe] || 0);
+  }
+
+  // Weekly and daily CRTs that are still active. Shows when each candle closed.
+  function renderWeeklyDailyCrt(data, pairs) {
+    const rows = [];
+    for (const p of pairs) {
+      const list = Array.isArray(p.crts) ? p.crts : [];
+      for (const c of list) {
+        if (c.timeframe !== '1W' && c.timeframe !== '1D') continue;
+        rows.push({ ...c, pair: p.pair, price: p.price });
+      }
+    }
+    rows.sort((a, b) =>
+      byTimeframeDesc(a, b) ||
+      ((b.confirmEpoch || b.sweepEpoch || 0) - (a.confirmEpoch || a.sweepEpoch || 0))
+    );
+
+    const weekly = rows.filter(r => r.timeframe === '1W').length;
+    const daily = rows.filter(r => r.timeframe === '1D').length;
+    el('wdSummary').textContent = data.crt
+      ? `${weekly} weekly and ${daily} daily CRTs are still active.`
+      : 'The server did not send CRT data. Update server.js to see this panel.';
+
+    // When a candle of this timeframe closed: its open time plus its length.
+    const closeMs = (epoch, tf) => {
+      const e = Number(epoch);
+      return Number.isFinite(e) ? (e + (TF_SECONDS[tf] || 0)) * 1000 : NaN;
+    };
+
+    el('wdCrt').innerHTML = rows.map(c => {
+      const buy = c.direction === 'BUY';
+      const st = crtStatus(c);
+      const confirmedAt = c.confirmEpoch ? formatTime(closeMs(c.confirmEpoch, c.timeframe)) : '—';
+      return `
+        <tr>
+          <td>${escapeHtml(c.pair)}</td>
+          <td class="tf-high">${escapeHtml(c.timeframe)}</td>
+          <td class="${buy ? 'buy' : 'sell'}">${escapeHtml(c.direction)}</td>
+          <td>${formatTime(closeMs(c.sweepEpoch, c.timeframe))}</td>
+          <td>${confirmedAt}</td>
+          <td>${price(c.rangeLow, c.pair)} – ${price(c.rangeHigh, c.pair)}</td>
+          <td>${price(c.sweepExtreme, c.pair)}</td>
+          <td>${price(c.target, c.pair)}</td>
+          <td>${price(c.price, c.pair)}</td>
+          <td class="${st.cls}">${escapeHtml(st.text)}</td>
+        </tr>`;
+    }).join('') || '<tr><td colspan="10">No weekly or daily CRT is active right now.</td></tr>';
+  }
+
+  // Key levels of every active CRT: high, 50%, low and sweep extreme, with price position.
+  const KEY_LEVEL_NEAR_PCT = 0.15;
+
+  function renderKeyLevels(data, pairs) {
+    const mode = el('klTf').value;
+    const allowed = tf => mode === 'all' ? true : (mode === 'h4' ? (TF_RANK[tf] || 0) >= 6 : tf === '1W' || tf === '1D');
+
+    const rows = [];
+    for (const p of pairs) {
+      const list = Array.isArray(p.crts) ? p.crts : [];
+      for (const c of list) {
+        if (!allowed(c.timeframe)) continue;
+        rows.push({ ...c, pair: p.pair, price: p.price });
+      }
+    }
+    rows.sort((a, b) =>
+      byTimeframeDesc(a, b) ||
+      ((b.confirmEpoch || b.sweepEpoch || 0) - (a.confirmEpoch || a.sweepEpoch || 0))
+    );
+
+    el('klSummary').textContent = data.crt
+      ? `${rows.length} CRT${rows.length === 1 ? '' : 's'} with key levels shown.`
+      : 'The server did not send CRT data. Update server.js to see this panel.';
+
+    el('keyLevels').innerHTML = rows.map(c => {
+      const buy = c.direction === 'BUY';
+      const high = Number(c.rangeHigh);
+      const low = Number(c.rangeLow);
+      const mid = Number.isFinite(Number(c.mid)) ? Number(c.mid) : (high + low) / 2;
+      const sweep = Number(c.sweepExtreme);
+      const n = Number(c.price);
+
+      // Premium (above 50%) or discount (below 50%), and whether it suits the direction.
+      let position = '—';
+      let positionCls = 'muted';
+      if (Number.isFinite(n)) {
+        const upper = n > mid;
+        const fits = buy ? !upper : upper;
+        position = (n > high ? 'Above range' : (n < low ? 'Below range' : (upper ? 'Premium' : 'Discount'))) +
+          (n === mid ? ' (at 50%)' : '') + (fits ? ' · fits' : '');
+        positionCls = fits ? 'strong' : 'muted';
+      }
+
+      // Closest key level to the current price.
+      let nearest = '—';
+      let nearestCls = 'muted';
+      if (Number.isFinite(n) && n > 0) {
+        const levels = [['CRT high', high], ['50%', mid], ['CRT low', low], ['Sweep', sweep]]
+          .filter(l => Number.isFinite(l[1]));
+        levels.sort((a, b) => Math.abs(n - a[1]) - Math.abs(n - b[1]));
+        const pct = Math.abs(n - levels[0][1]) / n * 100;
+        nearest = `${levels[0][0]} (${pct.toFixed(3)}%)`;
+        nearestCls = pct <= KEY_LEVEL_NEAR_PCT ? 'near' : 'muted';
+      }
+
+      const epoch = Number(c.confirmEpoch || c.sweepEpoch);
+      const closedMs = Number.isFinite(epoch) ? (epoch + (TF_SECONDS[c.timeframe] || 0)) * 1000 : NaN;
+      const highTf = (TF_RANK[c.timeframe] || 0) >= 4;
+      return `
+        <tr>
+          <td>${escapeHtml(c.pair)}</td>
+          <td class="${highTf ? 'tf-high' : ''}">${escapeHtml(c.timeframe)}</td>
+          <td class="${buy ? 'buy' : 'sell'}">${escapeHtml(c.direction)}</td>
+          <td>${formatTime(closedMs)}</td>
+          <td>${price(high, c.pair)}</td>
+          <td>${price(mid, c.pair)}</td>
+          <td>${price(low, c.pair)}</td>
+          <td>${price(sweep, c.pair)}</td>
+          <td>${price(n, c.pair)}</td>
+          <td class="${positionCls}">${escapeHtml(position)}</td>
+          <td class="${nearestCls}">${escapeHtml(nearest)}</td>
+        </tr>`;
+    }).join('') || '<tr><td colspan="11">No CRT key levels to show for this selection.</td></tr>';
   }
 
   function renderCrtPanels(data, pairs, zones, priceByPair) {
@@ -1194,6 +1390,7 @@
     }).join('') || '<tr><td colspan="11">No signals saved yet.</td></tr>';
   }
 
+  el('klTf').addEventListener('change', () => refreshDashboard());
   el('sigFilter').addEventListener('change', () => renderSignalHistory(loadHistory()));
   el('resFilter').addEventListener('change', () => renderSignalHistory(loadHistory()));
   el('sigSort').addEventListener('change', () => renderSignalHistory(loadHistory()));
@@ -1285,6 +1482,8 @@
 
       // CRT radar, zone + CRT confluence and timeframe agreement.
       renderCrtPanels(data, pairs, zones, priceByPair);
+      renderWeeklyDailyCrt(data, pairs);
+      renderKeyLevels(data, pairs);
 
       el('pairs').innerHTML = pairs.map(p => `
         <tr>
