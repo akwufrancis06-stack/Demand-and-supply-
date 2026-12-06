@@ -48,6 +48,10 @@
     .near { color: #f5c542; font-weight: bold; }
     .inzone { color: #ff7a59; font-weight: bold; }
     .stale { color: #ff7a59; font-weight: bold; }
+    .priority-high { color: #25b985; font-weight: bold; }
+    .priority-watch { color: #f5c542; font-weight: bold; }
+    .priority-neutral { color: #93a4bc; font-weight: bold; }
+    .priority-outside { color: #ff7a59; font-weight: bold; }
     .signal {
       padding: 12px;
       border: 1px solid #26354b;
@@ -227,11 +231,11 @@
   <section>
     <h3>CRT key levels</h3>
     <p class="muted">
-      The key levels of each active CRT: the CRT high, the 50% middle, the CRT low and the
-      sweep extreme. "Position" says whether price is in the premium (above 50%) or the
-      discount (below 50%) half of the range. A buy fits best in the discount half and a sell
-      in the premium half. "Nearest level" shows the closest key level and how far price is
-      from it; it turns yellow when price is within 0.15% of a level.
+      This panel assesses each active CRT's current price location. BUY setups are better
+      located in the discount half (below 50%); SELL setups are better located in the premium
+      half (above 50%). HIGH PRIORITY means price is in the favourable half and within 0.15%
+      of a key level. WATCH means the location is favourable but price is not close to a key
+      level. This is a location scanner, not a trade-entry confirmation.
     </p>
     <div class="controls">
       <label>Timeframes
@@ -257,11 +261,13 @@
             <th>Sweep extreme</th>
             <th>Price</th>
             <th>Position</th>
+            <th>Location</th>
             <th>Nearest level</th>
+            <th>Priority</th>
           </tr>
         </thead>
         <tbody id="keyLevels">
-          <tr><td colspan="11">Waiting for CRT data...</td></tr>
+          <tr><td colspan="13">Waiting for CRT data...</td></tr>
         </tbody>
       </table>
     </div>
@@ -687,12 +693,14 @@
     }).join('') || '<tr><td colspan="10">No weekly or daily CRT is active right now.</td></tr>';
   }
 
-  // Key levels of every active CRT: high, 50%, low and sweep extreme, with price position.
+  // CRT key-level opportunity scanner. Location only; it does not confirm an entry.
   const KEY_LEVEL_NEAR_PCT = 0.15;
 
   function renderKeyLevels(data, pairs) {
     const mode = el('klTf').value;
-    const allowed = tf => mode === 'all' ? true : (mode === 'h4' ? (TF_RANK[tf] || 0) >= 6 : tf === '1W' || tf === '1D');
+    const allowed = tf => mode === 'all'
+      ? true
+      : (mode === 'h4' ? (TF_RANK[tf] || 0) >= 6 : tf === '1W' || tf === '1D');
 
     const rows = [];
     for (const p of pairs) {
@@ -702,64 +710,146 @@
         rows.push({ ...c, pair: p.pair, price: p.price });
       }
     }
-    rows.sort((a, b) =>
-      byTimeframeDesc(a, b) ||
-      ((b.confirmEpoch || b.sweepEpoch || 0) - (a.confirmEpoch || a.sweepEpoch || 0))
-    );
 
-    el('klSummary').textContent = data.crt
-      ? `${rows.length} CRT${rows.length === 1 ? '' : 's'} with key levels shown.`
-      : 'The server did not send CRT data. Update server.js to see this panel.';
-
-    el('keyLevels').innerHTML = rows.map(c => {
+    const assessed = rows.map(c => {
       const buy = c.direction === 'BUY';
       const high = Number(c.rangeHigh);
       const low = Number(c.rangeLow);
       const mid = Number.isFinite(Number(c.mid)) ? Number(c.mid) : (high + low) / 2;
       const sweep = Number(c.sweepExtreme);
       const n = Number(c.price);
+      const validRange = Number.isFinite(high) && Number.isFinite(low) && high > low;
+      const validPrice = Number.isFinite(n) && n > 0;
 
-      // Premium (above 50%) or discount (below 50%), and whether it suits the direction.
       let position = '—';
-      let positionCls = 'muted';
-      if (Number.isFinite(n)) {
-        const upper = n > mid;
-        const fits = buy ? !upper : upper;
-        position = (n > high ? 'Above range' : (n < low ? 'Below range' : (upper ? 'Premium' : 'Discount'))) +
-          (n === mid ? ' (at 50%)' : '') + (fits ? ' · fits' : '');
-        positionCls = fits ? 'strong' : 'muted';
-      }
-
-      // Closest key level to the current price.
+      let location = 'NO PRICE';
+      let locationCls = 'muted';
+      let priority = 'NEUTRAL';
+      let priorityCls = 'priority-neutral';
       let nearest = '—';
+      let nearestPct = Infinity;
       let nearestCls = 'muted';
-      if (Number.isFinite(n) && n > 0) {
-        const levels = [['CRT high', high], ['50%', mid], ['CRT low', low], ['Sweep', sweep]]
-          .filter(l => Number.isFinite(l[1]));
-        levels.sort((a, b) => Math.abs(n - a[1]) - Math.abs(n - b[1]));
-        const pct = Math.abs(n - levels[0][1]) / n * 100;
-        nearest = `${levels[0][0]} (${pct.toFixed(3)}%)`;
-        nearestCls = pct <= KEY_LEVEL_NEAR_PCT ? 'near' : 'muted';
+
+      if (validPrice && validRange) {
+        if (n > high) {
+          position = 'Above range';
+          location = 'OUTSIDE RANGE';
+          locationCls = 'stale';
+          priority = 'OUTSIDE RANGE';
+          priorityCls = 'priority-outside';
+        } else if (n < low) {
+          position = 'Below range';
+          location = 'OUTSIDE RANGE';
+          locationCls = 'stale';
+          priority = 'OUTSIDE RANGE';
+          priorityCls = 'priority-outside';
+        } else if (Math.abs(n - mid) < 1e-10) {
+          position = 'At 50%';
+          location = 'NEUTRAL';
+          locationCls = 'muted';
+          priority = 'NEUTRAL';
+          priorityCls = 'priority-neutral';
+        } else {
+          const upper = n > mid;
+          position = upper ? 'Premium' : 'Discount';
+          const favourable = buy ? !upper : upper;
+          if (favourable) {
+            location = buy ? 'BUY LOCATION' : 'SELL LOCATION';
+            locationCls = 'strong';
+          } else {
+            location = 'NOT IDEAL';
+            locationCls = 'muted';
+          }
+        }
+
+        const levels = [
+          ['CRT high', high],
+          ['50%', mid],
+          ['CRT low', low],
+          ['Sweep', sweep]
+        ].filter(level => Number.isFinite(level[1]));
+
+        if (levels.length) {
+          levels.sort((a, b) => Math.abs(n - a[1]) - Math.abs(n - b[1]));
+          nearestPct = Math.abs(n - levels[0][1]) / n * 100;
+          nearest = `${levels[0][0]} (${nearestPct.toFixed(3)}%)`;
+          nearestCls = nearestPct <= KEY_LEVEL_NEAR_PCT ? 'near' : 'muted';
+        }
+
+        if (location === 'BUY LOCATION' || location === 'SELL LOCATION') {
+          if (nearestPct <= KEY_LEVEL_NEAR_PCT) {
+            priority = 'HIGH PRIORITY';
+            priorityCls = 'priority-high';
+          } else {
+            priority = 'WATCH';
+            priorityCls = 'priority-watch';
+          }
+        }
       }
 
       const epoch = Number(c.confirmEpoch || c.sweepEpoch);
       const closedMs = Number.isFinite(epoch) ? (epoch + (TF_SECONDS[c.timeframe] || 0)) * 1000 : NaN;
-      const highTf = (TF_RANK[c.timeframe] || 0) >= 4;
-      return `
-        <tr>
-          <td>${escapeHtml(c.pair)}</td>
-          <td class="${highTf ? 'tf-high' : ''}">${escapeHtml(c.timeframe)}</td>
-          <td class="${buy ? 'buy' : 'sell'}">${escapeHtml(c.direction)}</td>
-          <td>${formatTime(closedMs)}</td>
-          <td>${price(high, c.pair)}</td>
-          <td>${price(mid, c.pair)}</td>
-          <td>${price(low, c.pair)}</td>
-          <td>${price(sweep, c.pair)}</td>
-          <td>${price(n, c.pair)}</td>
-          <td class="${positionCls}">${escapeHtml(position)}</td>
-          <td class="${nearestCls}">${escapeHtml(nearest)}</td>
-        </tr>`;
-    }).join('') || '<tr><td colspan="11">No CRT key levels to show for this selection.</td></tr>';
+      return {
+        ...c,
+        buy,
+        high,
+        low,
+        mid,
+        sweep,
+        n,
+        position,
+        location,
+        locationCls,
+        priority,
+        priorityCls,
+        nearest,
+        nearestCls,
+        closedMs,
+        nearestPct
+      };
+    });
+
+    const priorityRank = {
+      'HIGH PRIORITY': 0,
+      'WATCH': 1,
+      'NEUTRAL': 2,
+      'OUTSIDE RANGE': 3
+    };
+
+    assessed.sort((a, b) =>
+      (priorityRank[a.priority] ?? 4) - (priorityRank[b.priority] ?? 4) ||
+      byTimeframeDesc(a, b) ||
+      ((b.confirmEpoch || b.sweepEpoch || 0) - (a.confirmEpoch || a.sweepEpoch || 0))
+    );
+
+    const counts = {
+      high: assessed.filter(c => c.priority === 'HIGH PRIORITY').length,
+      watch: assessed.filter(c => c.priority === 'WATCH').length,
+      neutral: assessed.filter(c => c.priority === 'NEUTRAL').length,
+      outside: assessed.filter(c => c.priority === 'OUTSIDE RANGE').length
+    };
+
+    el('klSummary').textContent = data.crt
+      ? `${assessed.length} CRTs assessed · ${counts.high} high priority · ${counts.watch} watch · ${counts.neutral} neutral · ${counts.outside} outside range.`
+      : 'The server did not send CRT data. Update server.js to see this panel.';
+
+    el('keyLevels').innerHTML = assessed.map(c => `
+      <tr>
+        <td>${escapeHtml(c.pair)}</td>
+        <td class="${(TF_RANK[c.timeframe] || 0) >= 4 ? 'tf-high' : ''}">${escapeHtml(c.timeframe)}</td>
+        <td class="${c.buy ? 'buy' : 'sell'}">${escapeHtml(c.direction)}</td>
+        <td>${formatTime(c.closedMs)}</td>
+        <td>${price(c.high, c.pair)}</td>
+        <td>${price(c.mid, c.pair)}</td>
+        <td>${price(c.low, c.pair)}</td>
+        <td>${price(c.sweep, c.pair)}</td>
+        <td>${price(c.n, c.pair)}</td>
+        <td class="${c.position === 'Premium' || c.position === 'Discount' ? 'strong' : 'muted'}">${escapeHtml(c.position)}</td>
+        <td class="${c.locationCls}">${escapeHtml(c.location)}</td>
+        <td class="${c.nearestCls}">${escapeHtml(c.nearest)}</td>
+        <td class="${c.priorityCls}">${escapeHtml(c.priority)}</td>
+      </tr>
+    `).join('') || '<tr><td colspan="13">No CRT key levels to show for this selection.</td></tr>';
   }
 
   // 15M and 30M CRTs with the zones where their sweep happened, to confirm entries at a zone.
