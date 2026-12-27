@@ -247,7 +247,15 @@ const TWELVE_PAIRS = {
   SOLUSD: 'SOL/USD'
 };
 
-const TARGET_PAIRS = [...DERIV_PAIRS, ...Object.keys(TWELVE_PAIRS)];
+// Stock indices: resolved from Deriv's active symbols. Deriv names them with an "OTC" prefix
+// (for example OTC_NDX), so they are matched separately from forex.
+// If the automatic match fails, set USTEC_SYMBOL or US30_SYMBOL to Deriv's exact symbol name.
+const INDEX_PAIRS = {
+  USTEC: { name: 'US Tech 100 (Nasdaq)', keys: ['NDX', 'USTECH100', 'USTEC', 'NASDAQ100', 'USTECH'] },
+  US30:  { name: 'Wall Street 30 (Dow)', keys: ['DJI', 'WALLSTREET30', 'US30', 'DOWJONES30', 'DOWJONES'] }
+};
+
+const TARGET_PAIRS = [...DERIV_PAIRS, ...Object.keys(INDEX_PAIRS), ...Object.keys(TWELVE_PAIRS)];
 
 /* =========================================================
    STATE
@@ -289,7 +297,7 @@ function prettyPair(pair) {
 }
 
 function priceDigits(pair, price) {
-  if (['XAUUSD', 'BTCUSD', 'ETHUSD', 'SOLUSD'].includes(pair)) return 2;
+  if (['XAUUSD', 'BTCUSD', 'ETHUSD', 'SOLUSD', 'USTEC', 'US30'].includes(pair)) return 2;
   if (pair.endsWith('JPY')) return 3;
   if (price >= 100) return 3;
   if (price >= 10) return 4;
@@ -1551,6 +1559,8 @@ async function resolveSymbols() {
   log(`Deriv returned ${symbols.length} active symbols.`);
 
   const available = new Map();
+  const availableIndex = new Map();
+  const indexCandidates = [];
   const normalize = value => String(value || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
 
   for (const item of symbols) {
@@ -1561,17 +1571,29 @@ async function resolveSymbols() {
     ).toUpperCase();
     const submarket = String(item.submarket || '').toLowerCase();
 
-    // Skip OTC markets.
-    if (`${symbol} ${display}`.toUpperCase().includes('OTC') || submarket.includes('otc')) continue;
+    const isOtc = `${symbol} ${display}`.toUpperCase().includes('OTC') || submarket.includes('otc');
 
     // Normalise first (removes non-letters and uppercases), then strip the FRX prefix.
     const symbolKey = normalize(symbol).replace(/^FRX/, '');
     const displayKey = normalize(display);
 
-    for (const target of DERIV_PAIRS) {
-      if (symbolKey === target || displayKey === target) {
-        if (!available.has(target)) available.set(target, symbol);
+    // Forex and gold: OTC markets are skipped.
+    if (!isOtc) {
+      for (const target of DERIV_PAIRS) {
+        if (symbolKey === target || displayKey === target) {
+          if (!available.has(target)) available.set(target, symbol);
+        }
       }
+    }
+
+    // Stock indices: Deriv names them OTC_..., matched by symbol or display name.
+    const indexKey = normalize(symbol).replace(/^OTC/, '');
+    for (const [name, cfg] of Object.entries(INDEX_PAIRS)) {
+      if (availableIndex.has(name)) continue;
+      if (cfg.keys.includes(indexKey) || cfg.keys.includes(displayKey)) availableIndex.set(name, symbol);
+    }
+    if (/NASDAQ|TECH|DOW|WALLSTREET|US30|NDX|DJI/.test(`${normalize(symbol)} ${displayKey}`)) {
+      indexCandidates.push(`${symbol} (${display})`);
     }
   }
 
@@ -1592,7 +1614,33 @@ async function resolveSymbols() {
     };
   }
 
-  const resolvedDeriv = DERIV_PAIRS.filter(pair => state.pairs[pair].symbol);
+  // US Tech and US30 (Deriv indices).
+  for (const [pair, cfg] of Object.entries(INDEX_PAIRS)) {
+    const resolvedSymbol = process.env[`${pair}_SYMBOL`] || availableIndex.get(pair) || null;
+    state.pairs[pair] = {
+      pair,
+      display: cfg.name,
+      source: 'deriv',
+      symbol: resolvedSymbol,
+      status: resolvedSymbol ? 'Waiting for first scan' : 'Unavailable on Deriv',
+      price: null,
+      priceTime: null,
+      priceSource: null,
+      lastScan: null,
+      crt: null,
+      error: ''
+    };
+  }
+  const indexNames = Object.keys(INDEX_PAIRS);
+  const resolvedIndex = indexNames.filter(pair => state.pairs[pair].symbol);
+  log(`Indices resolved: ${resolvedIndex.map(pair => `${pair}=${state.pairs[pair].symbol}`).join(', ') || 'none'}.`);
+  if (resolvedIndex.length < indexNames.length) {
+    log(`Index not found on Deriv: ${indexNames.filter(pair => !state.pairs[pair].symbol).join(', ')}. ` +
+      `Possible matches: ${indexCandidates.slice(0, 10).join('; ') || 'none'}. ` +
+      `Set USTEC_SYMBOL or US30_SYMBOL to the exact Deriv symbol.`);
+  }
+
+  const resolvedDeriv = [...DERIV_PAIRS, ...indexNames].filter(pair => state.pairs[pair].symbol);
   const missing = DERIV_PAIRS.filter(pair => !state.pairs[pair].symbol);
 
   log(`Deriv resolved ${resolvedDeriv.length}/${DERIV_PAIRS.length} forex/gold markets.`);
