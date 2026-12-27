@@ -501,7 +501,7 @@
     if (value === null || value === undefined || !Number.isFinite(n)) return '—';
     let digits = 5;
     if (pair && pair.endsWith('JPY')) digits = 3;
-    else if (pair && ['XAUUSD', 'BTCUSD', 'ETHUSD', 'SOLUSD'].includes(pair)) digits = 2;
+    else if (pair && ['XAUUSD', 'BTCUSD', 'ETHUSD', 'SOLUSD', 'USTEC', 'US30'].includes(pair)) digits = 2;
     else if (n >= 100) digits = 3;
     else if (n >= 10) digits = 4;
     return n.toFixed(digits);
