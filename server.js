@@ -12,6 +12,10 @@ const DERIV_WS_URL = 'wss://api.derivws.com/trading/v1/options/ws/public';
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID || '';
 const TWELVE_DATA_API_KEY = process.env.TWELVE_DATA_API_KEY || '';
+// Optional second Twelve Data key used ONLY for the Nasdaq stocks. It has its own daily and
+// per-minute limits, so the stocks cannot use up the crypto allowance. If it is not set,
+// stocks share TWELVE_DATA_API_KEY with crypto.
+const TWELVE_DATA_API_KEY_STOCKS = process.env.TWELVE_DATA_API_KEY_STOCKS || '';
 // Optional. If set, the dashboard and /api/status require this token.
 const DASHBOARD_TOKEN = process.env.DASHBOARD_TOKEN || '';
 
@@ -27,8 +31,18 @@ const TD_GAP_MS = Math.max(1000, Number(process.env.TD_GAP_MS || 8000));
 const TD_DAILY_BUDGET = Math.max(10, Number(process.env.TD_DAILY_BUDGET || 750));
 // Crypto candles come from Twelve Data, so crypto is scanned on a slower schedule than forex.
 const CRYPTO_SCAN_INTERVAL_MS = Math.max(SCAN_INTERVAL_MS, Number(process.env.CRYPTO_SCAN_INTERVAL_MIN || 20) * 60_000);
+
+// Nasdaq stocks: candles come from Twelve Data too. They are only scanned while the US market
+// is open (see usMarketOpen), on their own schedule, so they use fewer requests.
+// STOCK_SYMBOLS: comma-separated list of Nasdaq tickers. Set STOCK_SYMBOLS= (empty) to turn stocks off.
+const STOCK_LIST = String(process.env.STOCK_SYMBOLS === undefined ? 'AAPL,TSLA,NVDA,AMZN' : process.env.STOCK_SYMBOLS)
+  .split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
+// Default: every 5 minutes when the stocks have their own key (TWELVE_DATA_API_KEY_STOCKS),
+// every 30 minutes when they share the crypto key, so they cannot use up its daily limit.
+const STOCK_SCAN_INTERVAL_MS = Math.max(SCAN_INTERVAL_MS, Number(process.env.STOCK_SCAN_INTERVAL_MIN || (TWELVE_DATA_API_KEY_STOCKS ? 5 : 30)) * 60_000);
+const STOCKS = STOCK_LIST;
+
 const CONFIRMATION_MAX_AGE_MS = 30 * 60 * 1000;
-const STOCKS = ['AAPL', 'TSLA', 'NVDA', 'AMZN']; // display only; not scanned
 const RR = 2;
 const ATR_PERIOD = 14;
 
@@ -169,6 +183,37 @@ const CRT_ALERT_MAX_AGE_MS = Math.max(5, Number(process.env.CRT_ALERT_MAX_AGE_MI
 const CRT_WARNING = String(process.env.CRT_WARNING || 'true').toLowerCase() !== 'false';
 
 /* =========================================================
+   DAILY CRT RESULTS (dashboard panel only; changes nothing about alerts or signals)
+========================================================= */
+
+// Every CRT from 4H down to 15M that finishes during the day is recorded as a WIN or a LOSS:
+//   WIN  = price reached the CRT target before breaking the sweep extreme.
+//   LOSS = price broke the sweep extreme first (or touched both in the same candle).
+// The record is kept all day and starts fresh at 12:00 am in the time zone below.
+// DAILY_TZ_OFFSET_MIN: minutes from UTC. Default 60 = UTC+1 (Nigeria). Uses the CRT Marker rules only.
+const DAILY_TZ_OFFSET_MIN = (process.env.DAILY_TZ_OFFSET_MIN && Number.isFinite(Number(process.env.DAILY_TZ_OFFSET_MIN)))
+  ? Number(process.env.DAILY_TZ_OFFSET_MIN)
+  : 60;
+const DAILY_CRT_TFS = ['15M', '30M', '1H', '2H', '3H', '4H'];
+const crtDayResults = new Map();
+
+function crtDayIndex(ms) { return Math.floor((ms + DAILY_TZ_OFFSET_MIN * 60000) / 86400000); }
+function crtDayStartMs(ms) { return crtDayIndex(ms) * 86400000 - DAILY_TZ_OFFSET_MIN * 60000; }
+
+// Keeps only today's finished CRTs. Results from earlier days are dropped, which is the 12 am wipe.
+function recordCrtResults(pair, list) {
+  const today = crtDayIndex(Date.now());
+  for (const [k, r] of crtDayResults) {
+    if (crtDayIndex(r.resolvedMs) !== today) crtDayResults.delete(k);
+  }
+  for (const r of list) {
+    if (crtDayIndex(r.resolvedMs) !== today) continue;
+    const key = `${pair}|${r.timeframe}|${r.direction}|${r.sweepEpoch}`;
+    if (!crtDayResults.has(key)) crtDayResults.set(key, { pair, ...r });
+  }
+}
+
+/* =========================================================
    ZONE SETTINGS
 ========================================================= */
 
@@ -240,22 +285,43 @@ const DERIV_PAIRS = [
   'XAUUSD'
 ];
 
-// Crypto: candles from Twelve Data. Key is the bot's pair name, value is Twelve Data's symbol.
-const TWELVE_PAIRS = {
+// Stock indices: US30 (Wall Street 30 / Dow) and USTEC (US Tech 100 / Nasdaq 100, also called NAS100).
+// Deriv names these OTC_..., and the old OTC filter skipped them, so they never resolved.
+// They are now matched by symbol or display name BEFORE the OTC filter.
+// If the auto-match picks the wrong Deriv symbol, set the env var US30_SYMBOL or USTEC_SYMBOL
+// to the exact Deriv symbol (the startup log lists the index-like symbols Deriv returned).
+const INDEX_PAIRS = {
+  US30: {
+    symbols: ['OTCDJI', 'DJI', 'US30'],
+    names: ['WALLSTREET30', 'WALLSTREETINDEX', 'US30', 'DOWJONES']
+  },
+  USTEC: {
+    symbols: ['OTCNDX', 'NDX', 'USTEC', 'US100', 'NAS100'],
+    names: ['USTECH100', 'USTECHINDEX', 'USTEC', 'NAS100', 'NASDAQ100']
+  }
+};
+const INDEX_KEYS = Object.keys(INDEX_PAIRS);
+const INDEX_LABELS = {
+  US30: 'US30 (Wall Street 30)',
+  USTEC: 'USTEC (US Tech 100 / NAS100)'
+};
+
+// Everything resolved from Deriv: forex, gold and the two indices.
+const DERIV_ALL = [...DERIV_PAIRS, ...INDEX_KEYS];
+
+// Twelve Data markets. Key is the bot's pair name, value is Twelve Data's symbol.
+// Crypto trades all week. Stocks (Nasdaq) are only scanned while the US market is open.
+const CRYPTO_PAIRS = {
   BTCUSD: 'BTC/USD',
   ETHUSD: 'ETH/USD',
   SOLUSD: 'SOL/USD'
 };
-
-// Stock indices: resolved from Deriv's active symbols. Deriv names them with an "OTC" prefix
-// (for example OTC_NDX), so they are matched separately from forex.
-// If the automatic match fails, set USTEC_SYMBOL or US30_SYMBOL to Deriv's exact symbol name.
-const INDEX_PAIRS = {
-  USTEC: { name: 'US Tech 100 (Nasdaq)', keys: ['NDX', 'USTECH100', 'USTEC', 'NASDAQ100', 'USTECH'] },
-  US30:  { name: 'Wall Street 30 (Dow)', keys: ['DJI', 'WALLSTREET30', 'US30', 'DOWJONES30', 'DOWJONES'] }
+const TWELVE_PAIRS = {
+  ...CRYPTO_PAIRS,
+  ...Object.fromEntries(STOCK_LIST.map(s => [s, s]))
 };
 
-const TARGET_PAIRS = [...DERIV_PAIRS, ...Object.keys(INDEX_PAIRS), ...Object.keys(TWELVE_PAIRS)];
+const TARGET_PAIRS = [...DERIV_ALL, ...Object.keys(TWELVE_PAIRS)];
 
 /* =========================================================
    STATE
@@ -292,12 +358,15 @@ function sleep(ms) {
 ========================================================= */
 
 function prettyPair(pair) {
+  if (INDEX_LABELS[pair]) return INDEX_LABELS[pair];
   if (STOCKS.includes(pair)) return pair;
   return pair.length === 6 ? `${pair.slice(0, 3)}/${pair.slice(3)}` : pair;
 }
 
 function priceDigits(pair, price) {
-  if (['XAUUSD', 'BTCUSD', 'ETHUSD', 'SOLUSD', 'USTEC', 'US30'].includes(pair)) return 2;
+  // Gold, crypto, stock indices and stocks all use two decimals.
+  if (['XAUUSD', 'BTCUSD', 'ETHUSD', 'SOLUSD'].includes(pair)) return 2;
+  if (INDEX_KEYS.includes(pair) || STOCKS.includes(pair)) return 2;
   if (pair.endsWith('JPY')) return 3;
   if (price >= 100) return 3;
   if (price >= 10) return 4;
@@ -310,6 +379,20 @@ function roundPrice(pair, value) {
 
 function fmtPrice(pair, value) {
   return Number(value).toFixed(priceDigits(pair, Number(value)));
+}
+
+/* =========================================================
+   US MARKET HOURS (for Nasdaq stocks)
+========================================================= */
+
+// The regular US session is 14:30-21:00 UTC in winter and 13:30-20:00 UTC in summer.
+// This window covers both, Monday to Friday, with a little margin. Outside it the stocks
+// are not scanned, which saves Twelve Data requests.
+function usMarketOpen(now = new Date()) {
+  const day = now.getUTCDay(); // 0 = Sunday, 6 = Saturday
+  if (day === 0 || day === 6) return false;
+  const mins = now.getUTCHours() * 60 + now.getUTCMinutes();
+  return mins >= 13 * 60 && mins < 21 * 60 + 30;
 }
 
 /* =========================================================
@@ -429,7 +512,7 @@ function detectCRT(candles, tf, modeOverride) {
 
 // CRT Marker rules, copied from the indicator's Pine Script (see CRT_RULES).
 // Returns every CRT that is still valid on this timeframe, oldest first.
-function detectCRTsMarker(candles, tf) {
+function detectCRTsMarker(candles, tf, resolvedOut) {
   if (!Array.isArray(candles) || candles.length < 3) return [];
   const closed = candles.slice(0, -1);        // the last candle is still forming
   const forming = candles[candles.length - 1]; // its wicks can already cancel a CRT
@@ -456,7 +539,30 @@ function detectCRTsMarker(candles, tf) {
       const hit = later.some(c => isBuy
         ? (c.low <= sl || c.high >= tp)
         : (c.high >= sl || c.low <= tp));
-      if (hit) continue;
+      if (hit) {
+        // Record how this CRT finished (dashboard only). Detection itself is unchanged.
+        if (resolvedOut && DAILY_CRT_TFS.includes(tf.label)) {
+          const idx = later.findIndex(c => isBuy
+            ? (c.low <= sl || c.high >= tp)
+            : (c.high >= sl || c.low <= tp));
+          const hc = later[idx];
+          const hitSl = isBuy ? hc.low <= sl : hc.high >= sl;
+          const hitTp = isBuy ? hc.high >= tp : hc.low <= tp;
+          resolvedOut.push({
+            direction,
+            timeframe: tf.label,
+            rangeHigh: ref.high,
+            rangeLow: ref.low,
+            target: tp,
+            sweepExtreme: sl,
+            sweepEpoch: sw.epoch,
+            result: hitTp && !hitSl ? 'WIN' : 'LOSS',
+            sameCandle: hitTp && hitSl,
+            resolvedMs: hc === forming ? Date.now() : (hc.epoch + tf.seconds) * 1000 - 1
+          });
+        }
+        continue;
+      }
 
       out.push({
         direction,
@@ -479,8 +585,8 @@ function detectCRTsMarker(candles, tf) {
 }
 
 // Every CRT on this timeframe under the chosen rules.
-function detectCRTs(candles, tf) {
-  if (CRT_RULES === 'marker') return detectCRTsMarker(candles, tf);
+function detectCRTs(candles, tf, resolvedOut) {
+  if (CRT_RULES === 'marker') return detectCRTsMarker(candles, tf, resolvedOut);
   const one = detectCRT(candles, tf);
   return one ? [one] : [];
 }
@@ -968,13 +1074,14 @@ class DerivSocket {
 const deriv = new DerivSocket();
 
 /* =========================================================
-   TWELVE DATA (crypto candles)
+   TWELVE DATA (crypto and Nasdaq stock candles)
 ========================================================= */
 
 // Free plan: 8 requests per minute AND 800 per day. To stay inside both, the bot
 //  - spaces requests out (TD_GAP_MS),
 //  - caches candles and only re-fetches a timeframe once a new candle has formed,
-//  - scans crypto every CRYPTO_SCAN_INTERVAL_MS instead of on every forex scan,
+//  - scans crypto every CRYPTO_SCAN_INTERVAL_MS and stocks every STOCK_SCAN_INTERVAL_MS
+//    (stocks only while the US market is open) instead of on every forex scan,
 //  - stops at TD_DAILY_BUDGET and shows "Paused" instead of "Scan error".
 class TdLimitError extends Error {
   constructor(message, resumeAtMs) {
@@ -984,7 +1091,14 @@ class TdLimitError extends Error {
   }
 }
 
-const td = { day: '', used: 0, pausedUntil: 0, pauseReason: '' };
+// One "lane" per Twelve Data key. Each lane keeps its own request counter, pause state and
+// request queue, so two keys do not slow each other down.
+function makeTdLane(name, apiKey) {
+  return { name, apiKey, day: '', used: 0, pausedUntil: 0, pauseReason: '', chain: Promise.resolve(), lastCall: 0 };
+}
+const tdMain = makeTdLane('crypto', TWELVE_DATA_API_KEY);
+const tdStocks = TWELVE_DATA_API_KEY_STOCKS ? makeTdLane('stocks', TWELVE_DATA_API_KEY_STOCKS) : tdMain;
+function tdLaneFor(p) { return p.kind === 'stock' ? tdStocks : tdMain; }
 const tdCache = new Map();
 
 function nextUtcResumeMs() {
@@ -992,75 +1106,72 @@ function nextUtcResumeMs() {
   return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 1, 0);
 }
 
-// Throws TdLimitError if Twelve Data should not be called right now.
-function tdCheckAllowed(needed = 1) {
+// Throws TdLimitError if this key should not be called right now.
+function tdCheckAllowed(lane, needed = 1) {
   const today = new Date().toISOString().slice(0, 10);
-  if (td.day !== today) { // new UTC day: the daily counter resets
-    td.day = today;
-    td.used = 0;
-    if (td.pauseReason === 'daily') { td.pausedUntil = 0; td.pauseReason = ''; }
+  if (lane.day !== today) { // new UTC day: the daily counter resets
+    lane.day = today;
+    lane.used = 0;
+    if (lane.pauseReason === 'daily') { lane.pausedUntil = 0; lane.pauseReason = ''; }
   }
-  if (td.pausedUntil && Date.now() >= td.pausedUntil) { td.pausedUntil = 0; td.pauseReason = ''; }
-  if (td.pausedUntil) {
+  if (lane.pausedUntil && Date.now() >= lane.pausedUntil) { lane.pausedUntil = 0; lane.pauseReason = ''; }
+  if (lane.pausedUntil) {
     throw new TdLimitError(
-      td.pauseReason === 'daily'
-        ? 'Twelve Data daily limit reached, resumes 00:01 UTC'
-        : 'Twelve Data per-minute limit hit, waiting a minute',
-      td.pausedUntil
+      lane.pauseReason === 'daily'
+        ? `Twelve Data daily limit reached (${lane.name} key), resumes 00:01 UTC`
+        : `Twelve Data per-minute limit hit (${lane.name} key), waiting a minute`,
+      lane.pausedUntil
     );
   }
-  if (td.used + needed > TD_DAILY_BUDGET) {
-    td.pausedUntil = nextUtcResumeMs();
-    td.pauseReason = 'daily';
-    throw new TdLimitError('Twelve Data daily budget used, resumes 00:01 UTC', td.pausedUntil);
+  if (lane.used + needed > TD_DAILY_BUDGET) {
+    lane.pausedUntil = nextUtcResumeMs();
+    lane.pauseReason = 'daily';
+    throw new TdLimitError(`Twelve Data daily budget used (${lane.name} key), resumes 00:01 UTC`, lane.pausedUntil);
   }
 }
 
-// Serialises Twelve Data requests so they never exceed the per-minute limit,
+// Serialises requests of one key so they never exceed the per-minute limit,
 // even when several scan workers run at once.
-let tdChain = Promise.resolve();
-let tdLastCall = 0;
-
-function tdRequest(url) {
-  const run = tdChain.then(async () => {
-    tdCheckAllowed(1);
-    const wait = TD_GAP_MS - (Date.now() - tdLastCall);
+function tdRequest(url, lane) {
+  const run = lane.chain.then(async () => {
+    tdCheckAllowed(lane, 1);
+    const wait = TD_GAP_MS - (Date.now() - lane.lastCall);
     if (wait > 0) await sleep(wait);
-    tdCheckAllowed(1); // check again after waiting; a limit may have been hit meanwhile
-    tdLastCall = Date.now();
-    td.used++;
+    tdCheckAllowed(lane, 1); // check again after waiting; a limit may have been hit meanwhile
+    lane.lastCall = Date.now();
+    lane.used++;
     const res = await fetch(url);
     const data = await res.json();
     const msg = String((data && data.message) || '');
     if (data && (data.code === 429 || /run out of API credits|too many requests/i.test(msg))) {
       if (/for the day/i.test(msg)) {
-        td.pausedUntil = nextUtcResumeMs();
-        td.pauseReason = 'daily';
-        td.used = Math.max(td.used, TD_DAILY_BUDGET);
-        throw new TdLimitError('Twelve Data daily limit reached, resumes 00:01 UTC', td.pausedUntil);
+        lane.pausedUntil = nextUtcResumeMs();
+        lane.pauseReason = 'daily';
+        lane.used = Math.max(lane.used, TD_DAILY_BUDGET);
+        throw new TdLimitError(`Twelve Data daily limit reached (${lane.name} key), resumes 00:01 UTC`, lane.pausedUntil);
       }
-      td.pausedUntil = Date.now() + 65_000;
-      td.pauseReason = 'minute';
-      throw new TdLimitError('Twelve Data per-minute limit hit, waiting a minute', td.pausedUntil);
+      lane.pausedUntil = Date.now() + 65_000;
+      lane.pauseReason = 'minute';
+      throw new TdLimitError(`Twelve Data per-minute limit hit (${lane.name} key), waiting a minute`, lane.pausedUntil);
     }
     return data;
   });
-  tdChain = run.catch(() => {});
+  lane.chain = run.catch(() => {});
   return run;
 }
 
-async function twelveHistory(tdSymbol, interval) {
-  if (!TWELVE_DATA_API_KEY) throw new Error('TWELVE_DATA_API_KEY is not set');
+async function twelveHistory(tdSymbol, interval, lane) {
+  if (!lane.apiKey) throw new Error('Twelve Data API key is not set');
 
   const params = new URLSearchParams({
     symbol: tdSymbol,
     interval,
     outputsize: '220',
     timezone: 'UTC',
-    apikey: TWELVE_DATA_API_KEY
+    apikey: lane.apiKey
   });
 
-  const data = await tdRequest(`https://api.twelvedata.com/time_series?${params}`);
+  const data = await tdRequest(`https://api.twelvedata.com/time_series?${params}`, lane);
 
   if (data.status === 'error' || !Array.isArray(data.values)) {
     throw new Error(`Twelve Data: ${data.message || 'no values returned'}`);
@@ -1080,14 +1191,14 @@ async function twelveHistory(tdSymbol, interval) {
 }
 
 // Re-fetches a timeframe only once a new candle has formed since the last fetch.
-async function twelveCandles(tdSymbol, tf) {
+async function twelveCandles(tdSymbol, tf, lane) {
   const key = `${tdSymbol}|${tf.tdInterval}`;
   const cached = tdCache.get(key);
   if (cached && cached.length) {
     const last = cached[cached.length - 1];
     if (Date.now() / 1000 < last.epoch + tf.seconds + 15) return cached;
   }
-  const candles = await twelveHistory(tdSymbol, tf.tdInterval);
+  const candles = await twelveHistory(tdSymbol, tf.tdInterval, lane);
   tdCache.set(key, candles);
   return candles;
 }
@@ -1095,7 +1206,7 @@ async function twelveCandles(tdSymbol, tf) {
 // Returns candles for a pair and timeframe, from whichever source the pair uses.
 async function getCandles(p, tf) {
   if (p.source === 'twelvedata') {
-    return twelveCandles(p.symbol, tf);
+    return twelveCandles(p.symbol, tf, tdLaneFor(p));
   }
   return deriv.history(p.symbol, tf.seconds);
 }
@@ -1535,14 +1646,15 @@ function confirmRejections(pair, candles) {
 ========================================================= */
 
 async function resolveSymbols() {
-  // Crypto pairs use Twelve Data and need no Deriv lookup.
+  // Crypto and Nasdaq stocks use Twelve Data and need no Deriv lookup.
   for (const [pair, tdSymbol] of Object.entries(TWELVE_PAIRS)) {
     state.pairs[pair] = {
       pair,
       display: prettyPair(pair),
       source: 'twelvedata',
+      kind: STOCK_LIST.includes(pair) ? 'stock' : 'crypto',
       symbol: tdSymbol,
-      status: TWELVE_DATA_API_KEY ? 'Waiting for first scan' : 'Missing TWELVE_DATA_API_KEY',
+      status: (STOCK_LIST.includes(pair) ? tdStocks : tdMain).apiKey ? 'Waiting for first scan' : 'Missing TWELVE_DATA_API_KEY',
       price: null,
       priceTime: null,
       priceSource: null,
@@ -1552,14 +1664,13 @@ async function resolveSymbols() {
     };
   }
 
-  // Forex and gold use Deriv.
+  // Forex, gold and the stock indices use Deriv.
   const response = await deriv.request({ active_symbols: 'brief' });
   const symbols = response.active_symbols || [];
   state.activeSymbolsCount = symbols.length;
   log(`Deriv returned ${symbols.length} active symbols.`);
 
   const available = new Map();
-  const availableIndex = new Map();
   const indexCandidates = [];
   const normalize = value => String(value || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
 
@@ -1571,33 +1682,47 @@ async function resolveSymbols() {
     ).toUpperCase();
     const submarket = String(item.submarket || '').toLowerCase();
 
-    const isOtc = `${symbol} ${display}`.toUpperCase().includes('OTC') || submarket.includes('otc');
+    // Stock indices (US30, USTEC) are named OTC_... on Deriv, so they are matched BEFORE
+    // the OTC skip below. Index-like symbols are also logged, to help if a match fails.
+    const rawKey = normalize(symbol);
+    const dispKey = normalize(display);
+    if (/DJI|NDX|WALLST|USTECH|US30|US100|NAS/.test(`${rawKey} ${dispKey}`)) {
+      indexCandidates.push(`${symbol} (${display})`);
+    }
+    let indexHit = false;
+    for (const [idxPair, spec] of Object.entries(INDEX_PAIRS)) {
+      const forced = String(process.env[`${idxPair}_SYMBOL`] || '');
+      const hit = forced
+        ? symbol === forced
+        : (spec.symbols.includes(rawKey) || spec.names.includes(dispKey));
+      if (hit && !available.has(idxPair)) {
+        available.set(idxPair, symbol);
+        indexHit = true;
+      }
+    }
+    if (indexHit) continue;
+
+    // Skip OTC markets.
+    if (`${symbol} ${display}`.toUpperCase().includes('OTC') || submarket.includes('otc')) continue;
 
     // Normalise first (removes non-letters and uppercases), then strip the FRX prefix.
     const symbolKey = normalize(symbol).replace(/^FRX/, '');
     const displayKey = normalize(display);
 
-    // Forex and gold: OTC markets are skipped.
-    if (!isOtc) {
-      for (const target of DERIV_PAIRS) {
-        if (symbolKey === target || displayKey === target) {
-          if (!available.has(target)) available.set(target, symbol);
-        }
+    for (const target of DERIV_PAIRS) {
+      if (symbolKey === target || displayKey === target) {
+        if (!available.has(target)) available.set(target, symbol);
       }
-    }
-
-    // Stock indices: Deriv names them OTC_..., matched by symbol or display name.
-    const indexKey = normalize(symbol).replace(/^OTC/, '');
-    for (const [name, cfg] of Object.entries(INDEX_PAIRS)) {
-      if (availableIndex.has(name)) continue;
-      if (cfg.keys.includes(indexKey) || cfg.keys.includes(displayKey)) availableIndex.set(name, symbol);
-    }
-    if (/NASDAQ|TECH|DOW|WALLSTREET|US30|NDX|DJI/.test(`${normalize(symbol)} ${displayKey}`)) {
-      indexCandidates.push(`${symbol} (${display})`);
     }
   }
 
-  for (const pair of DERIV_PAIRS) {
+  if (indexCandidates.length) {
+    log(`Index-like Deriv symbols: ${indexCandidates.join(', ')}`);
+  } else {
+    log('No index-like symbols were returned by Deriv.');
+  }
+
+  for (const pair of DERIV_ALL) {
     const resolvedSymbol = available.get(pair);
     state.pairs[pair] = {
       pair,
@@ -1614,38 +1739,15 @@ async function resolveSymbols() {
     };
   }
 
-  // US Tech and US30 (Deriv indices).
-  for (const [pair, cfg] of Object.entries(INDEX_PAIRS)) {
-    const resolvedSymbol = process.env[`${pair}_SYMBOL`] || availableIndex.get(pair) || null;
-    state.pairs[pair] = {
-      pair,
-      display: cfg.name,
-      source: 'deriv',
-      symbol: resolvedSymbol,
-      status: resolvedSymbol ? 'Waiting for first scan' : 'Unavailable on Deriv',
-      price: null,
-      priceTime: null,
-      priceSource: null,
-      lastScan: null,
-      crt: null,
-      error: ''
-    };
-  }
-  const indexNames = Object.keys(INDEX_PAIRS);
-  const resolvedIndex = indexNames.filter(pair => state.pairs[pair].symbol);
-  log(`Indices resolved: ${resolvedIndex.map(pair => `${pair}=${state.pairs[pair].symbol}`).join(', ') || 'none'}.`);
-  if (resolvedIndex.length < indexNames.length) {
-    log(`Index not found on Deriv: ${indexNames.filter(pair => !state.pairs[pair].symbol).join(', ')}. ` +
-      `Possible matches: ${indexCandidates.slice(0, 10).join('; ') || 'none'}. ` +
-      `Set USTEC_SYMBOL or US30_SYMBOL to the exact Deriv symbol.`);
-  }
+  const resolvedDeriv = DERIV_ALL.filter(pair => state.pairs[pair].symbol);
+  const missing = DERIV_ALL.filter(pair => !state.pairs[pair].symbol);
 
-  const resolvedDeriv = [...DERIV_PAIRS, ...indexNames].filter(pair => state.pairs[pair].symbol);
-  const missing = DERIV_PAIRS.filter(pair => !state.pairs[pair].symbol);
-
-  log(`Deriv resolved ${resolvedDeriv.length}/${DERIV_PAIRS.length} forex/gold markets.`);
+  log(`Deriv resolved ${resolvedDeriv.length}/${DERIV_ALL.length} forex/gold/index markets.`);
   if (missing.length) {
     log(`Unavailable on Deriv: ${missing.map(prettyPair).join(', ')}`);
+  }
+  for (const idx of INDEX_KEYS) {
+    if (state.pairs[idx].symbol) log(`${idx} uses Deriv symbol ${state.pairs[idx].symbol}`);
   }
 
   if (resolvedDeriv.length) {
@@ -1661,14 +1763,14 @@ async function scanPair(pair) {
   const p = state.pairs[pair];
   if (!p || !p.symbol) return;
 
-  if (p.source === 'twelvedata' && !TWELVE_DATA_API_KEY) {
-    p.status = 'Missing TWELVE_DATA_API_KEY';
+  if (p.source === 'twelvedata' && !tdLaneFor(p).apiKey) {
+    p.status = p.kind === 'stock' && TWELVE_DATA_API_KEY_STOCKS === '' ? 'Missing TWELVE_DATA_API_KEY' : 'Missing Twelve Data key';
     return;
   }
 
   if (p.source === 'twelvedata') {
     try {
-      tdCheckAllowed(6); // a full scan of one pair needs up to 6 requests
+      tdCheckAllowed(tdLaneFor(p), 6); // a full scan of one pair needs up to 6 requests
     } catch (e) {
       if (e instanceof TdLimitError) {
         p.status = `Paused: ${e.message}`;
@@ -1677,8 +1779,10 @@ async function scanPair(pair) {
       }
       throw e;
     }
-    // The next crypto scan is due after the crypto interval; runScan skips it until then.
-    p.nextDueMs = Date.now() + CRYPTO_SCAN_INTERVAL_MS - 60_000;
+    // The next scan of this market is due after its own interval (crypto or stock);
+    // runScan skips it until then.
+    const everyMs = p.kind === 'stock' ? STOCK_SCAN_INTERVAL_MS : CRYPTO_SCAN_INTERVAL_MS;
+    p.nextDueMs = Date.now() + everyMs - 60_000;
   }
 
   try {
@@ -1688,6 +1792,7 @@ async function scanPair(pair) {
     let candles5m = null;
     const crtFound = [];
     const warnFound = [];
+    const resolvedFound = [];
 
     const fetched = {};
     for (const tf of ZONE_TIMEFRAMES) {
@@ -1722,7 +1827,7 @@ async function scanPair(pair) {
       };
 
       if (CRT_TFS.some(t => t.label === tf.label)) {
-        crtFound.push(...markFresh(detectCRTs(candles, tf)));
+        crtFound.push(...markFresh(detectCRTs(candles, tf, resolvedFound)));
       }
       // Early warning: a CRT whose sweep candle has just closed, before candle 3 confirms.
       if (CRT_WARNING && CRT_RULES === 'strict' && CRT_ALERT_TFS.includes(tf.label)) {
@@ -1733,6 +1838,9 @@ async function scanPair(pair) {
     }
 
     if (!candles5m || candles5m.length < 3) throw new Error('Not enough 5M candles');
+
+    // Daily CRT results for the dashboard.
+    recordCrtResults(pair, resolvedFound);
 
     // Update CRT before any touch check so the filter sees the latest setup.
     const crtKey = c => `${c.timeframe}-${c.direction}-${c.sweepEpoch}`;
@@ -1778,7 +1886,7 @@ async function scanPair(pair) {
     sendCRTAlerts(pair, p, pruned);
     sendCRTWarnings(pair, p, pruned);
 
-    // 4. Fallback touch check when no live tick is available (e.g. Twelve Data crypto).
+    // 4. Fallback touch check when no live tick is available (e.g. Twelve Data crypto and stocks).
     if (!hasFreshTick) {
       p.price = last5.close;
       p.priceTime = last5.epoch;
@@ -1822,10 +1930,16 @@ async function runScan() {
       await deriv.connect();
     }
     const nowMs = Date.now();
+    const marketOpen = usMarketOpen();
     const pairs = TARGET_PAIRS.filter(pair => {
       const p = state.pairs[pair];
       if (!p || !p.symbol) return false;
-      // Crypto (Twelve Data) runs on its own, slower schedule.
+      // Nasdaq stocks are only scanned while the US market is open.
+      if (p.kind === 'stock' && !marketOpen) {
+        if (tdStocks.apiKey) p.status = 'US market closed';
+        return false;
+      }
+      // Crypto and stocks (Twelve Data) run on their own, slower schedules.
       if (p.source === 'twelvedata' && p.nextDueMs && nowMs < p.nextDueMs) return false;
       return true;
     });
@@ -1850,7 +1964,8 @@ async function runScan() {
 
 async function startUp() {
   log(`Zone mode: ${ZONE_MODE}${ZONE_MODE === 'ob' ? ` | create ${OB_CREATE} | draw ${OB_DRAW} | remove ${OB_REMOVE} | max ${OB_MAX_PER_TF}/timeframe` : ''}`);
-  log(`Twelve Data: ${TD_DAILY_BUDGET}/day budget, crypto scanned every ${Math.round(CRYPTO_SCAN_INTERVAL_MS / 60000)} min`);
+  log(`Twelve Data: ${TD_DAILY_BUDGET}/day budget per key, crypto scanned every ${Math.round(CRYPTO_SCAN_INTERVAL_MS / 60000)} min, stocks ${tdStocks !== tdMain ? 'use their own separate key' : 'share the crypto key'}`);
+  log(`Indices: ${INDEX_KEYS.join(', ')} | Nasdaq stocks: ${STOCK_LIST.length ? STOCK_LIST.join(', ') : 'none'} (scanned every ${Math.round(STOCK_SCAN_INTERVAL_MS / 60000)} min while the US market is open)`);
   log(`CRT mode: ${CRT_MODE}${CRT_MODE === 'off' ? '' : ` | rules ${CRT_RULES} | timeframes ${CRT_TFS.map(t => t.label).join(',')} | valid bars ${CRT_VALID_BARS} | at-zone ${CRT_AT_ZONE} | color rule ${CRT_REQUIRE_COLOR} | candle-3 rule ${CRT_CONFIRM_MODE} | early warning ${CRT_WARNING} | trade plan ${CRT_MANAGE_TRADE} | CRT alerts ${CRT_ALERTS ? CRT_ALERT_TFS.join(',') : 'off'}`}`);
 
   while (true) {
@@ -1899,14 +2014,39 @@ app.get('/api/status', requireDashboardAuth, (_req, res) => {
     activeSymbolsCount: state.activeSymbolsCount,
     targetPairCount: TARGET_PAIRS.length,
     timeframes: ZONE_TIMEFRAMES.map(tf => tf.label),
+    indices: INDEX_KEYS,
+    stocks: STOCK_LIST,
+    usMarketOpen: usMarketOpen(),
     zoneMode: { mode: ZONE_MODE, create: OB_CREATE, draw: OB_DRAW, remove: OB_REMOVE, maxPerTimeframe: MAX_PER_TF },
     crt: { mode: CRT_MODE, rules: CRT_RULES, timeframes: CRT_TFS.map(t => t.label), validBars: CRT_VALID_BARS, atZone: CRT_AT_ZONE, requireColor: CRT_REQUIRE_COLOR, manageTrade: CRT_MANAGE_TRADE, confirmCandle3: CRT_CONFIRM_CANDLE3, confirmMode: CRT_CONFIRM_MODE, earlyWarning: CRT_WARNING, zoneTolerance: CRT_ZONE_TOLERANCE, alerts: CRT_ALERTS ? CRT_ALERT_TFS : [] },
     twelveData: {
-      usedToday: td.used,
+      dailyBudgetPerKey: TD_DAILY_BUDGET,
+      separateStockKey: tdStocks !== tdMain,
+      crypto: {
+        usedToday: tdMain.used,
+        pausedUntil: tdMain.pausedUntil ? new Date(tdMain.pausedUntil).toISOString() : null
+      },
+      stocks: {
+        usedToday: tdStocks.used,
+        pausedUntil: tdStocks.pausedUntil ? new Date(tdStocks.pausedUntil).toISOString() : null
+      },
+      // kept for the older dashboard: totals across both keys
+      usedToday: tdMain.used + (tdStocks !== tdMain ? tdStocks.used : 0),
       dailyBudget: TD_DAILY_BUDGET,
-      pausedUntil: td.pausedUntil ? new Date(td.pausedUntil).toISOString() : null,
-      cryptoScanEveryMin: Math.round(CRYPTO_SCAN_INTERVAL_MS / 60000)
+      pausedUntil: tdMain.pausedUntil ? new Date(tdMain.pausedUntil).toISOString() : null,
+      cryptoScanEveryMin: Math.round(CRYPTO_SCAN_INTERVAL_MS / 60000),
+      stockScanEveryMin: Math.round(STOCK_SCAN_INTERVAL_MS / 60000)
     },
+    dailyCrt: (CRT_RULES === 'marker' && CRT_MODE !== 'off')
+      ? {
+          enabled: true,
+          dayStartMs: crtDayStartMs(Date.now()),
+          dayEndMs: crtDayStartMs(Date.now()) + 86400000,
+          tzOffsetMin: DAILY_TZ_OFFSET_MIN,
+          timeframes: DAILY_CRT_TFS,
+          results: [...crtDayResults.values()].sort((a, b) => b.resolvedMs - a.resolvedMs)
+        }
+      : { enabled: false },
     pairs: Object.values(state.pairs),
     zones: state.zones.slice().sort((a, b) => b.createdAt - a.createdAt),
     signals: state.signals,
