@@ -331,6 +331,52 @@
   </section>
 
   <section>
+    <h3>Today's CRT results (4H to 15M)</h3>
+    <p class="muted">
+      Every 4H, 3H, 2H, 1H, 30M and 15M CRT that finished today. <strong>Win</strong> means price
+      reached the CRT target before breaking the sweep extreme. <strong>Loss</strong> means price
+      broke the sweep extreme first. The record stays all day and starts fresh at 12:00 am
+      (<span id="dailyTz">bot time</span>).
+    </p>
+    <p class="note" id="dailySummary">Waiting for CRT data...</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Timeframe</th>
+            <th>Wins</th>
+            <th>Losses</th>
+            <th>Total</th>
+            <th>Win rate</th>
+          </tr>
+        </thead>
+        <tbody id="dailyByTf">
+          <tr><td colspan="5">Waiting for CRT data...</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Finished at</th>
+            <th>Market</th>
+            <th>Timeframe</th>
+            <th>Direction</th>
+            <th>Result</th>
+            <th>CRT range</th>
+            <th>Sweep extreme</th>
+            <th>Target</th>
+          </tr>
+        </thead>
+        <tbody id="dailyCrt">
+          <tr><td colspan="8">Waiting for CRT data...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
     <h3>Market status</h3>
     <div class="table-wrap">
       <table>
@@ -501,7 +547,7 @@
     if (value === null || value === undefined || !Number.isFinite(n)) return '—';
     let digits = 5;
     if (pair && pair.endsWith('JPY')) digits = 3;
-    else if (pair && ['XAUUSD', 'BTCUSD', 'ETHUSD', 'SOLUSD', 'USTEC', 'US30'].includes(pair)) digits = 2;
+    else if (pair && ['XAUUSD', 'BTCUSD', 'ETHUSD', 'SOLUSD'].includes(pair)) digits = 2;
     else if (n >= 100) digits = 3;
     else if (n >= 10) digits = 4;
     return n.toFixed(digits);
@@ -996,6 +1042,86 @@
     }).join('') || '<tr><td colspan="10">No markets have a CRT right now.</td></tr>';
   }
 
+  /* -------------------------------------------------------
+     Today's CRT results (4H to 15M): wins and losses, wiped at 12 am
+  ------------------------------------------------------- */
+
+  const DAILY_TFS = ['4H', '3H', '2H', '1H', '30M', '15M'];
+
+  function renderDailyCrt(data) {
+    const d = data.dailyCrt;
+    if (!d || !d.enabled) {
+      el('dailySummary').textContent = d
+        ? 'Daily CRT results need CRT_RULES=marker and CRT mode on (both are the default).'
+        : 'The server did not send daily CRT results. Update server.js to see this panel.';
+      el('dailyByTf').innerHTML = '<tr><td colspan="5">No data.</td></tr>';
+      el('dailyCrt').innerHTML = '<tr><td colspan="8">No data.</td></tr>';
+      return;
+    }
+
+    const off = Number(d.tzOffsetMin) || 0;
+    const sign = off >= 0 ? '+' : '-';
+    const hours = Math.floor(Math.abs(off) / 60);
+    const mins = Math.abs(off) % 60;
+    el('dailyTz').textContent = 'UTC' + sign + hours + (mins ? ':' + String(mins).padStart(2, '0') : '');
+
+    const results = Array.isArray(d.results) ? d.results : [];
+    const counts = {};
+    for (const tf of DAILY_TFS) counts[tf] = { win: 0, loss: 0 };
+    for (const r of results) {
+      if (!counts[r.timeframe]) continue;
+      if (r.result === 'WIN') counts[r.timeframe].win++;
+      else counts[r.timeframe].loss++;
+    }
+
+    const rate = (w, l) => (w + l) ? Math.round(w / (w + l) * 100) + '%' : '—';
+    let totalWin = 0;
+    let totalLoss = 0;
+    const rows = DAILY_TFS.map(tf => {
+      const c = counts[tf];
+      totalWin += c.win;
+      totalLoss += c.loss;
+      return `
+        <tr>
+          <td class="tf-high">${escapeHtml(tf)}</td>
+          <td class="strong">${c.win}</td>
+          <td class="${c.loss ? 'stale' : 'muted'}">${c.loss}</td>
+          <td>${c.win + c.loss}</td>
+          <td>${rate(c.win, c.loss)}</td>
+        </tr>`;
+    });
+    rows.push(`
+        <tr>
+          <td><strong>All</strong></td>
+          <td class="strong">${totalWin}</td>
+          <td class="${totalLoss ? 'stale' : 'muted'}">${totalLoss}</td>
+          <td>${totalWin + totalLoss}</td>
+          <td>${rate(totalWin, totalLoss)}</td>
+        </tr>`);
+    el('dailyByTf').innerHTML = rows.join('');
+
+    el('dailySummary').textContent =
+      `${totalWin} win${totalWin === 1 ? '' : 's'} and ${totalLoss} loss${totalLoss === 1 ? '' : 'es'} today. ` +
+      `Day started ${formatTime(d.dayStartMs)}. A fresh record starts ${formatTime(d.dayEndMs)}. ` +
+      `A loss marked "same candle" touched both the target and the sweep extreme in one candle, so it is counted as a loss.`;
+
+    el('dailyCrt').innerHTML = results.slice(0, 300).map(r => {
+      const buy = r.direction === 'BUY';
+      const win = r.result === 'WIN';
+      return `
+        <tr>
+          <td>${formatTime(r.resolvedMs)}</td>
+          <td>${escapeHtml(r.pair)}</td>
+          <td class="tf-high">${escapeHtml(r.timeframe)}</td>
+          <td class="${buy ? 'buy' : 'sell'}">${escapeHtml(r.direction)}</td>
+          <td class="${win ? 'strong' : 'stale'}">${win ? 'WIN' : (r.sameCandle ? 'LOSS (same candle)' : 'LOSS')}</td>
+          <td>${price(r.rangeLow, r.pair)} – ${price(r.rangeHigh, r.pair)}</td>
+          <td>${price(r.sweepExtreme, r.pair)}</td>
+          <td>${price(r.target, r.pair)}</td>
+        </tr>`;
+    }).join('') || '<tr><td colspan="8">No 4H to 15M CRT has finished yet today.</td></tr>';
+  }
+
   el('klTf').addEventListener('change', () => refreshDashboard());
   el('ltfMode').addEventListener('change', () => refreshDashboard());
 
@@ -1073,6 +1199,7 @@
       renderWeeklyDailyCrt(data, pairs);
       renderKeyLevels(data, pairs);
       renderLowerTfCrt(data, pairs, zones);
+      renderDailyCrt(data);
 
       el('pairs').innerHTML = pairs.map(p => `
         <tr>
