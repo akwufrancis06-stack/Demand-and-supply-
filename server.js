@@ -63,6 +63,11 @@ const ZONE_TIMEFRAMES = [
   { label: '2H',  seconds: 7200,  tdInterval: '2h',    maxAgeBars: 0, zones: false, derivedFrom: '1H' },
   { label: '3H',  seconds: 10800, tdInterval: '3h',    maxAgeBars: 0, zones: false, derivedFrom: '1H' },
   { label: '4H',  seconds: 14400, tdInterval: '4h',    maxAgeBars: 60 },  // about 10 days
+  // 6H and 8H are also built from the 1H candles (aligned to 00:00 UTC: 6H opens at 00, 06, 12
+  // and 18; 8H opens at 00, 08 and 16) and used for CRT only, not for zones. They need no
+  // extra requests. They are kept in this position so CRT timeframes stay in ascending order.
+  { label: '6H',  seconds: 21600, tdInterval: '6h',    maxAgeBars: 0, zones: false, derivedFrom: '1H' },
+  { label: '8H',  seconds: 28800, tdInterval: '8h',    maxAgeBars: 0, zones: false, derivedFrom: '1H' },
   { label: '1D',  seconds: 86400, tdInterval: '1day',  maxAgeBars: 30 },  // about 30 days
   // 1W is built from the daily candles (Deriv has no weekly data) and is used for CRT only,
   // not for zones. It needs no extra requests.
@@ -102,11 +107,11 @@ const CRT_RULES = String(process.env.CRT_RULES || 'marker').toLowerCase() === 's
 const CRT_LOOKBACK_DAYS = Math.max(1, Number(process.env.CRT_LOOKBACK_DAYS || 2));
 
 // CRT_TIMEFRAMES: comma-separated list of timeframes checked for CRT.
-// Any of 5M, 15M, 30M, 1H, 4H, 1D, or ALL for every timeframe.
-// Default: 15M,30M,1H,2H,3H,4H,1D,1W,MN (every timeframe except 5M, which is noisy).
+// Any of 5M, 15M, 30M, 1H, 2H, 3H, 4H, 6H, 8H, 1D, 1W, MN, or ALL for every timeframe.
+// Default: 15M,30M,1H,2H,3H,4H,6H,8H,1D,1W,MN (every timeframe except 5M, which is noisy).
 // MN is the monthly timeframe.
 // (The old single CRT_TIMEFRAME variable still works if CRT_TIMEFRAMES is not set.)
-const CRT_TF_LABELS = String(process.env.CRT_TIMEFRAMES || process.env.CRT_TIMEFRAME || '15M,30M,1H,2H,3H,4H,1D,1W,MN')
+const CRT_TF_LABELS = String(process.env.CRT_TIMEFRAMES || process.env.CRT_TIMEFRAME || '15M,30M,1H,2H,3H,4H,6H,8H,1D,1W,MN')
   .split(',').map(x => x.trim().toUpperCase()).filter(Boolean);
 const CRT_TFS = ZONE_TIMEFRAMES.filter(tf => CRT_TF_LABELS.includes('ALL') || CRT_TF_LABELS.includes(tf.label));
 if (!CRT_TFS.length) CRT_TFS.push(ZONE_TIMEFRAMES.find(tf => tf.label === '4H'));
@@ -167,11 +172,11 @@ const CRT_MIN_RR = Math.max(0.5, Number(process.env.CRT_MIN_RR || 1));
 
 // CRT_ALERTS: when true (default), a standalone Telegram message is sent each time a
 // NEW CRT forms on one of the CRT_ALERT_TIMEFRAMES, even if price is not at any zone.
-// CRT_ALERT_TIMEFRAMES: default 1H,2H,3H,4H,1D,1W,MN. Remove 1H if it sends too many messages.
+// CRT_ALERT_TIMEFRAMES: default 1H,2H,3H,4H,6H,8H,1D,1W,MN. Remove 1H if it sends too many messages.
 // CRT_ALERT_MAX_AGE_MIN: a CRT is only announced if its sweep candle closed within this
 // many minutes, so restarting the bot does not replay old CRTs. Default 60.
 const CRT_ALERTS = String(process.env.CRT_ALERTS || 'true').toLowerCase() !== 'false';
-const CRT_ALERT_TFS = String(process.env.CRT_ALERT_TIMEFRAMES || '1H,2H,3H,4H,1D,1W,MN')
+const CRT_ALERT_TFS = String(process.env.CRT_ALERT_TIMEFRAMES || '1H,2H,3H,4H,6H,8H,1D,1W,MN')
   .split(',').map(x => x.trim().toUpperCase()).filter(Boolean);
 const CRT_ALERT_MAX_AGE_MS = Math.max(5, Number(process.env.CRT_ALERT_MAX_AGE_MIN || 60)) * 60 * 1000;
 
