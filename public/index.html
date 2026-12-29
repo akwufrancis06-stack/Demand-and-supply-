@@ -314,6 +314,8 @@
             <th>Market</th>
             <th>1W</th>
             <th>1D</th>
+            <th>8H</th>
+            <th>6H</th>
             <th>4H</th>
             <th>3H</th>
             <th>2H</th>
@@ -324,7 +326,7 @@
           </tr>
         </thead>
         <tbody id="crtAgree">
-          <tr><td colspan="10">Waiting for CRT data...</td></tr>
+          <tr><td colspan="12">Waiting for CRT data...</td></tr>
         </tbody>
       </table>
     </div>
@@ -352,6 +354,31 @@
         </thead>
         <tbody id="dailyByTf">
           <tr><td colspan="5">Waiting for CRT data...</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">
+      By market: each market on its own row. For every timeframe it shows how many CRTs won (W)
+      and lost (L) today. Green means only wins, red means only losses, yellow means both.
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Market</th>
+            <th>4H</th>
+            <th>3H</th>
+            <th>2H</th>
+            <th>1H</th>
+            <th>30M</th>
+            <th>15M</th>
+            <th>Wins</th>
+            <th>Losses</th>
+            <th>Win rate</th>
+          </tr>
+        </thead>
+        <tbody id="dailyByPair">
+          <tr><td colspan="10">Waiting for CRT data...</td></tr>
         </tbody>
       </table>
     </div>
@@ -521,15 +548,15 @@
   const STALE_SCAN_MIN = 15;
 
   // Higher timeframes rank first when zones are sorted.
-  const TF_RANK = { '1W': 9, '1D': 8, '12H': 7, '4H': 6, '3H': 5.5, '2H': 5, '1H': 4, '30M': 3, '15M': 2, '5M': 1 };
+  const TF_RANK = { '1W': 9, '1D': 8, '12H': 7, '8H': 6.6, '6H': 6.3, '4H': 6, '3H': 5.5, '2H': 5, '1H': 4, '30M': 3, '15M': 2, '5M': 1 };
 
   // Timeframes shown in the summary table, highest first.
   const TF_ORDER = ['1W', '1D', '12H', '4H', '2H', '1H', '30M', '15M', '5M'];
 
   // CRT panels: seconds per timeframe (to show when a CRT candle closed), the columns of
   // the agreement table, and the zone tolerance used if the server does not report one.
-  const TF_SECONDS = { '5M': 300, '15M': 900, '30M': 1800, '1H': 3600, '2H': 7200, '3H': 10800, '4H': 14400, '1D': 86400, '1W': 604800 };
-  const AGREE_TFS = ['1W', '1D', '4H', '3H', '2H', '1H', '30M', '15M'];
+  const TF_SECONDS = { '5M': 300, '15M': 900, '30M': 1800, '1H': 3600, '2H': 7200, '3H': 10800, '4H': 14400, '6H': 21600, '8H': 28800, '1D': 86400, '1W': 604800 };
+  const AGREE_TFS = ['1W', '1D', '8H', '6H', '4H', '3H', '2H', '1H', '30M', '15M'];
   const DEFAULT_CRT_TOL = 0.1;
 
   el('approachPct').textContent = APPROACH_PCT;
@@ -1039,7 +1066,7 @@
           : `<span class="muted">${dir} only</span>`;
       }
       return `<tr><td>${escapeHtml(r.pair)}</td>${cells}<td>${agreement}</td></tr>`;
-    }).join('') || '<tr><td colspan="10">No markets have a CRT right now.</td></tr>';
+    }).join('') || '<tr><td colspan="12">No markets have a CRT right now.</td></tr>';
   }
 
   /* -------------------------------------------------------
@@ -1055,6 +1082,7 @@
         ? 'Daily CRT results need CRT_RULES=marker and CRT mode on (both are the default).'
         : 'The server did not send daily CRT results. Update server.js to see this panel.';
       el('dailyByTf').innerHTML = '<tr><td colspan="5">No data.</td></tr>';
+      el('dailyByPair').innerHTML = '<tr><td colspan="10">No data.</td></tr>';
       el('dailyCrt').innerHTML = '<tr><td colspan="8">No data.</td></tr>';
       return;
     }
@@ -1099,6 +1127,36 @@
           <td>${rate(totalWin, totalLoss)}</td>
         </tr>`);
     el('dailyByTf').innerHTML = rows.join('');
+
+    // Each market on its own row, with the wins and losses of every timeframe.
+    const byPair = {};
+    for (const r of results) {
+      if (!counts[r.timeframe]) continue;
+      const p = byPair[r.pair] || (byPair[r.pair] = { win: 0, loss: 0, tf: {} });
+      const t = p.tf[r.timeframe] || (p.tf[r.timeframe] = { win: 0, loss: 0 });
+      if (r.result === 'WIN') { t.win++; p.win++; } else { t.loss++; p.loss++; }
+    }
+    const pairRows = Object.keys(byPair)
+      .sort((a, b) => (byPair[b].win + byPair[b].loss) - (byPair[a].win + byPair[a].loss) || a.localeCompare(b))
+      .map(pair => {
+        const p = byPair[pair];
+        const cells = DAILY_TFS.map(tf => {
+          const t = p.tf[tf];
+          if (!t) return '<td class="muted">—</td>';
+          const cls = t.win && t.loss ? 'near' : (t.win ? 'strong' : 'stale');
+          return `<td class="${cls}">${t.win}W ${t.loss}L</td>`;
+        }).join('');
+        return `
+        <tr>
+          <td>${escapeHtml(pair)}</td>
+          ${cells}
+          <td class="strong">${p.win}</td>
+          <td class="${p.loss ? 'stale' : 'muted'}">${p.loss}</td>
+          <td>${rate(p.win, p.loss)}</td>
+        </tr>`;
+      });
+    el('dailyByPair').innerHTML = pairRows.join('') ||
+      '<tr><td colspan="10">No 4H to 15M CRT has finished yet today.</td></tr>';
 
     el('dailySummary').textContent =
       `${totalWin} win${totalWin === 1 ? '' : 's'} and ${totalLoss} loss${totalLoss === 1 ? '' : 'es'} today. ` +
